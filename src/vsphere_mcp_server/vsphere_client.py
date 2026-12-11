@@ -54,7 +54,7 @@ class VSphereClient:
         except requests.exceptions.RequestException as e:
             raise ConnectionError(f"Authentication failed: {str(e)}") from e
 
-    def get(self, endpoint: str) -> Dict[str, Any]:
+    def get(self, endpoint: str, *, allow_missing: bool = True) -> Dict[str, Any]:
         """Make authenticated GET request."""
         if not self.session_token:
             self.authenticate()
@@ -67,7 +67,7 @@ class VSphereClient:
                 self.authenticate()
                 response = self.session.get(f"{self.base_url}/{endpoint}", timeout=30)
 
-            if response.status_code == 404:
+            if response.status_code == 404 and allow_missing:
                 # vSphere API returns 404 for empty collections (e.g. no snapshots)
                 return {"value": []}
             response.raise_for_status()
