@@ -149,8 +149,31 @@ deployment for production use.
 
 ## Available Tools
 
-42 tools are exposed. `hostname` is optional everywhere and falls back to
+46 tools are exposed. `hostname` is optional everywhere and falls back to
 `VCENTER_HOST`.
+
+### Read-only VMware Tags
+
+| Tool | Description | Parameters |
+| --- | --- | --- |
+| `list_tag_categories` | Read categories, descriptions, cardinality and object types | `hostname` |
+| `list_tags` | Read tags with their category names and IDs | `category` (optional), `hostname` |
+| `get_vm_tags` | Read tags attached to one VM | `vm_id` (ID or exact name), `hostname` |
+| `list_vms_by_tag` | Find VMs attached to a tag | `tag` (ID or exact name), `category` (optional), `hostname` |
+
+Names match exactly, ignoring case. Ambiguous names return an error: use a VM/tag/category ID, or narrow a tag with `category`.
+Results are JSON text containing the source `vcenter` and `result`. These tools use the existing credentials and TLS settings; `hostname` defaults to `VCENTER_HOST`. They can be hidden through `DISABLED_TOOLS` like other tools.
+
+Examples:
+
+```python
+list_tag_categories()
+list_tags(category="Environment")
+get_vm_tags(vm_id="web-server-01")
+list_vms_by_tag(tag="Production", category="Environment")
+```
+
+Tagging uses the CIS REST API under `/rest/com/vmware/cis/tagging`. Association queries use POST but do not change tags. The account needs read access to the relevant objects, tags and categories. Results reflect the account's visibility; an empty result does not establish that no tags exist for other users. Unsupported endpoints and permission failures are returned as errors.
 
 ### VM Management
 | Tool | Description | Parameters |

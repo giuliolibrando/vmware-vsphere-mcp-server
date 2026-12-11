@@ -1,6 +1,7 @@
 """vSphere MCP Server - Main server implementation - Docker/Environment version."""
 
 import os
+import json
 import re
 import time
 from datetime import datetime, timedelta
@@ -14,6 +15,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .vsphere_client import VSphereClient
+from .tagging import TaggingClient
 from .pyvmomi_client import PyVmomiClient
 from .soap_client import SoapClient
 from .inventory import (FilterCondition, aggregate, fetch_inventory,
@@ -99,6 +101,59 @@ def _wait_for_pyvmomi_task(task, timeout=300, interval=2):
         elapsed += interval
         info = task.info
     return info, False
+
+
+# Read-only tagging tools. CIS query operations use POST but do not mutate tags.
+def _tag_query(operation: str, hostname: Optional[str], **kwargs) -> str:
+    hostname = hostname or os.environ.get("VCENTER_HOST")
+    if not hostname:
+        return "Error: No hostname provided and VCENTER_HOST not set in environment"
+    client = VSphereClient(hostname)
+    try:
+        result = getattr(TaggingClient(client), operation)(**kwargs)
+        return json.dumps({"vcenter": hostname, "result": result}, ensure_ascii=False)
+    except (ConnectionError, ValueError, KeyError, TypeError) as e:
+        return _handle_error(e, operation)
+    finally:
+        client.close()
+
+
+@_tool(_READ_ONLY)
+def list_tag_categories(hostname: Optional[str] = None) -> str:
+    """List readable VMware tag categories with IDs, names, descriptions,
+    cardinality and associable object types. hostname defaults to VCENTER_HOST.
+    """
+    return _tag_query("list_categories", hostname)
+
+
+@_tool(_READ_ONLY)
+def list_tags(category: Optional[str] = None, hostname: Optional[str] = None) -> str:
+    """List readable VMware tags with IDs, names, descriptions and category names.
+    category optionally selects an exact category name (case-insensitive) or ID.
+    Ambiguous names require an ID. hostname defaults to VCENTER_HOST.
+    """
+    return _tag_query("list_tags", hostname, category=category)
+
+
+@_tool(_READ_ONLY)
+def get_vm_tags(vm_id: str, hostname: Optional[str] = None) -> str:
+    """Read tags attached to one VM, including tag and category names and IDs.
+    vm_id is a vm-### ID or exact VM name (case-insensitive). Duplicate names
+    require an ID. Only readable tags are returned; an empty list means no
+    visible tags. hostname defaults to VCENTER_HOST.
+    """
+    return _tag_query("get_vm_tags", hostname, vm_id=vm_id)
+
+
+@_tool(_READ_ONLY)
+def list_vms_by_tag(tag: str, category: Optional[str] = None,
+                    hostname: Optional[str] = None) -> str:
+    """Find visible VMs attached to a VMware tag, returning VM IDs and names.
+    tag is an exact tag name (case-insensitive) or ID. category optionally scopes
+    the tag by exact category name or ID. Duplicate tag names require a category
+    or tag ID. Non-VM associations are excluded. hostname defaults to VCENTER_HOST.
+    """
+    return _tag_query("list_vms_by_tag", hostname, tag=tag, category=category)
 
 
 # VM Management Tools

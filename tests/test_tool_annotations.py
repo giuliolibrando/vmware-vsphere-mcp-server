@@ -46,6 +46,38 @@ def test_read_only_tools_are_marked_read_only():
             assert tool.annotations.readOnlyHint is True, tool.name
 
 
+def test_tag_tools_are_registered_read_only():
+    by_name = {tool.name: tool for tool in _tools()}
+    for name in ("list_tag_categories", "list_tags", "get_vm_tags", "list_vms_by_tag"):
+        assert by_name[name].annotations.readOnlyHint is True
+
+
+def test_tag_query_uses_selected_host_and_closes_on_error(monkeypatch):
+    from unittest.mock import Mock
+
+    client = Mock()
+    client.get.side_effect = ConnectionError("403 Forbidden")
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(server, "VSphereClient", factory)
+    result = server.list_tag_categories(hostname="vc.example.test")
+    factory.assert_called_once_with("vc.example.test")
+    client.close.assert_called_once_with()
+    assert "403" in result
+
+
+def test_tag_query_defaults_to_configured_host(monkeypatch):
+    import json
+    from unittest.mock import Mock
+
+    client = Mock()
+    client.get.return_value = {"value": []}
+    monkeypatch.setenv("VCENTER_HOST", "default.example.test")
+    monkeypatch.setattr(server, "VSphereClient", Mock(return_value=client))
+    assert json.loads(server.list_tag_categories()) == {
+        "vcenter": "default.example.test", "result": []}
+    client.close.assert_called_once_with()
+
+
 def test_mutating_tools_declare_destructive_and_idempotent_hints():
     by_name = {tool.name: tool for tool in _tools()}
     for name, (destructive, idempotent) in MUTATING.items():
@@ -59,12 +91,14 @@ def test_mutating_tools_declare_destructive_and_idempotent_hints():
 def test_disabled_tools_are_not_registered(monkeypatch):
     import importlib
 
-    monkeypatch.setenv("DISABLED_TOOLS", " delete_vm, revert_vm_snapshot ,typo_tool")
+    monkeypatch.setenv("DISABLED_TOOLS", " delete_vm, revert_vm_snapshot ,get_vm_tags,typo_tool")
     try:
         reloaded = importlib.reload(server)
         names = {tool.name for tool in reloaded.mcp._tool_manager.list_tools()}
         assert "delete_vm" not in names
         assert "revert_vm_snapshot" not in names
+        assert "get_vm_tags" not in names
+        assert "list_tags" in names
         assert "list_vms" in names
         assert reloaded._DISABLED_TOOLS - reloaded._ALL_TOOL_NAMES == {"typo_tool"}
     finally:
