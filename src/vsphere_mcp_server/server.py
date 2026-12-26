@@ -18,6 +18,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from .identifiers import url_part
 from .vsphere_client import VSphereClient
 from .tagging import TaggingClient
 from .pyvmomi_client import PyVmomiClient
@@ -104,18 +105,6 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
                 {"error": "Forbidden: set MCP_AUTH_TOKEN to allow non-local access"},
                 status_code=403)
         return await call_next(request)
-
-
-def _url_part(value: str) -> str:
-    """Check a caller-supplied vSphere ID before it goes into a REST URL.
-
-    Without this, an ID such as "vm-1/power/stop?x=" would reach a different
-    endpoint than the tool's own, bypassing DISABLED_TOOLS. Refusing is safer
-    than percent-encoding, which a proxy or vCenter may decode again.
-    """
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]+", value) or value in (".", ".."):
-        raise ValueError(f"invalid vSphere identifier {value!r}")
-    return value
 
 
 def _handle_error(e: Exception, operation: str) -> str:
@@ -337,7 +326,7 @@ def get_vm_details(vm_id: str, hostname: Optional[str] = None) -> str:
 
             vm_id = vm_id_found
 
-        response = client.get(f"vcenter/vm/{_url_part(vm_id)}")
+        response = client.get(f"vcenter/vm/{url_part(vm_id)}")
         vm = response.get("value", {})
 
         if not vm:
@@ -387,7 +376,7 @@ def power_on_vm(vm_id: str, hostname: Optional[str] = None) -> str:
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        client.post(f"vcenter/vm/{_url_part(vm_id)}/power/start")
+        client.post(f"vcenter/vm/{url_part(vm_id)}/power/start")
         return "Power on initiated for VM " + vm_id
 
     except (ConnectionError, ValueError, KeyError) as e:
@@ -410,7 +399,7 @@ def power_off_vm(vm_id: str, hostname: Optional[str] = None) -> str:
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        client.post(f"vcenter/vm/{_url_part(vm_id)}/power/stop")
+        client.post(f"vcenter/vm/{url_part(vm_id)}/power/stop")
         return f"Power off initiated for VM {vm_id}"
 
     except (ConnectionError, ValueError, KeyError) as e:
@@ -605,7 +594,7 @@ def get_datacenter_details(hostname: Optional[str] = None, datacenter_id: Option
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        response = client.get(f"vcenter/datacenter/{_url_part(datacenter_id)}")
+        response = client.get(f"vcenter/datacenter/{url_part(datacenter_id)}")
         dc = response.get("value", {})
 
         if not dc:
@@ -722,7 +711,7 @@ def get_datastore_details(hostname: Optional[str] = None, datastore_id: Optional
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        response = client.get(f"vcenter/datastore/{_url_part(datastore_id)}")
+        response = client.get(f"vcenter/datastore/{url_part(datastore_id)}")
         ds = response.get("value", {})
 
         if not ds:
@@ -775,7 +764,7 @@ def list_folders(hostname: Optional[str] = None, folder_type: str = "VIRTUAL_MAC
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        response = client.get(f"vcenter/folder?filter.type={_url_part(folder_type)}")
+        response = client.get(f"vcenter/folder?filter.type={url_part(folder_type)}")
         folders = response.get("value", [])
         if name_contains:
             folders = [f for f in folders
@@ -817,7 +806,7 @@ def get_folder_details(hostname: Optional[str] = None, folder_id: Optional[str] 
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        response = client.get(f"vcenter/folder/{_url_part(folder_id)}")
+        response = client.get(f"vcenter/folder/{url_part(folder_id)}")
         folder = response.get("value", {})
 
         if not folder:
@@ -941,7 +930,7 @@ def get_network_details(hostname: Optional[str] = None, network_id: Optional[str
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        response = client.get(f"vcenter/network/{_url_part(network_id)}")
+        response = client.get(f"vcenter/network/{url_part(network_id)}")
         network = response.get("value", {})
 
         if not network:
@@ -1171,7 +1160,7 @@ def get_vm_storage_info(hostname: Optional[str] = None, vm_id: Optional[str] = N
                 return f"Virtual machine '{vm_id}' not found by name"
             vm_id = vm_id_found
 
-        vm_details = client.get(f"vcenter/vm/{_url_part(vm_id)}")
+        vm_details = client.get(f"vcenter/vm/{url_part(vm_id)}")
         vm_data = vm_details.get("value", {})
 
         result = f"Storage Information for {vm_data.get('name', vm_id)} (ID: {vm_id}):\n\n"
@@ -1889,13 +1878,13 @@ def bulk_power_operations(operation: str, vm_list: str, hostname: Optional[str] 
             
             try:
                 if operation == 'on':
-                    client.post(f"vcenter/vm/{_url_part(vm_id)}/power/start")
+                    client.post(f"vcenter/vm/{url_part(vm_id)}/power/start")
                     results.append(f"✅ {vm_name}: Power on initiated")
                 elif operation == 'off':
-                    client.post(f"vcenter/vm/{_url_part(vm_id)}/power/stop")
+                    client.post(f"vcenter/vm/{url_part(vm_id)}/power/stop")
                     results.append(f"✅ {vm_name}: Power off initiated")
                 elif operation == 'restart':
-                    client.post(f"vcenter/vm/{_url_part(vm_id)}/power/reset")
+                    client.post(f"vcenter/vm/{url_part(vm_id)}/power/reset")
                     results.append(f"✅ {vm_name}: Restart initiated")
             except Exception as e:
                 results.append(f"❌ {vm_name}: Error - {str(e)}")
@@ -2026,7 +2015,7 @@ def delete_vm(vm_id: str, confirm: bool = False, hostname: Optional[str] = None)
             vm_id = vm_id_found
         
         # Delete VM
-        client.delete(f"vcenter/vm/{_url_part(vm_id)}")
+        client.delete(f"vcenter/vm/{url_part(vm_id)}")
         return f"✅ VM {vm_id} deleted successfully"
         
     except (ConnectionError, ValueError, KeyError) as e:
@@ -2090,7 +2079,7 @@ def modify_vm_resources(vm_id: str, cpu_count: Optional[int] = None, memory_gb: 
             modification_data["memory"] = {"size_MiB": memory_gb * 1024}
         
         # Apply modifications
-        client.patch(f"vcenter/vm/{_url_part(vm_id)}", modification_data)
+        client.patch(f"vcenter/vm/{url_part(vm_id)}", modification_data)
         
         changes = []
         if cpu_count is not None:
@@ -2145,7 +2134,7 @@ def bulk_delete_vms(vm_list: str, confirm: bool = False, hostname: Optional[str]
                 continue
             
             try:
-                client.delete(f"vcenter/vm/{_url_part(vm_id)}")
+                client.delete(f"vcenter/vm/{url_part(vm_id)}")
                 results.append(f"✅ {vm_name}: Deleted successfully")
             except Exception as e:
                 results.append(f"❌ {vm_name}: Error - {str(e)}")
@@ -2197,7 +2186,7 @@ def force_power_off_vm(vm_id: str, confirm: bool = False, hostname: Optional[str
             vm_id = vm_id_found
         
         # Force power off
-        client.post(f"vcenter/vm/{_url_part(vm_id)}/power/stop")
+        client.post(f"vcenter/vm/{url_part(vm_id)}/power/stop")
         return f"⚠️  VM {vm_id} force powered off (equivalent to pulling power cord)"
         
     except (ConnectionError, ValueError, KeyError) as e:
