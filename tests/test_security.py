@@ -10,6 +10,7 @@ from starlette.testclient import TestClient
 from vsphere_mcp_server import (pyvmomi_client, server, soap_client,
                                 vsphere_client)
 from vsphere_mcp_server.credentials import resolve_vcenter_host
+from vsphere_mcp_server.identifiers import url_part
 
 CLIENTS = [vsphere_client.VSphereClient, pyvmomi_client.PyVmomiClient,
            soap_client.SoapClient]
@@ -136,7 +137,7 @@ def test_ids_cannot_change_the_rest_endpoint(monkeypatch, tool, kwargs, prefix, 
 @pytest.mark.parametrize("value", ["", ".", "..", "vm-1\n", "vm-1%2Fx", "a b"])
 def test_malformed_identifiers_are_refused(value):
     with pytest.raises(ValueError):
-        server._url_part(value)
+        url_part(value)
 
 
 # ── TLS verification ─────────────────────────────────────────────
