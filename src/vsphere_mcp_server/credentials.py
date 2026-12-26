@@ -12,6 +12,37 @@ class VCenterCredentials(NamedTuple):
     insecure: bool = False
 
 
+def is_insecure() -> bool:
+    """True when INSECURE explicitly disables TLS certificate verification."""
+    return os.environ.get('INSECURE', 'False').strip().lower() in ('true', '1', 't')
+
+
+def resolve_vcenter_host(hostname: Optional[str] = None) -> str:
+    """Return the vCenter host to contact, refusing hosts the operator did not list.
+
+    The credentials from the environment are sent to whatever host a client
+    connects to, and `hostname` comes from the MCP caller. Only VCENTER_HOST
+    and the entries of VCENTER_ALLOWED_HOSTS (comma-separated) are therefore
+    accepted. The configured spelling is returned, never the caller's string.
+    """
+    default = os.environ.get('VCENTER_HOST', '').strip()
+    if not hostname or not hostname.strip():
+        if not default:
+            raise ValueError("VCENTER_HOST is not set in the environment")
+        return default
+
+    extra = os.environ.get('VCENTER_ALLOWED_HOSTS', '').split(',')
+    allowed = {h.strip().lower(): h.strip() for h in [default, *extra] if h.strip()}
+    resolved = allowed.get(hostname.strip().lower())
+    if resolved is None:
+        raise ValueError(
+            f"Host {hostname!r} is not allowed: only VCENTER_HOST and the hosts "
+            "listed in VCENTER_ALLOWED_HOSTS can be contacted. Omit hostname to "
+            "use the default vCenter."
+        )
+    return resolved
+
+
 def extract_domain(hostname: str) -> str:
     """Extract domain from FQDN."""
     parts = hostname.split(".")
@@ -39,8 +70,7 @@ def get_vcenter_credentials(hostname: str) -> Optional[VCenterCredentials]:
     host = os.environ.get('VCENTER_HOST')
     user = os.environ.get('VCENTER_USER')
     password = os.environ.get('VCENTER_PASSWORD')
-    # Read the INSECURE variable and convert it to boolean
-    insecure = os.environ.get('INSECURE', 'False').lower() in ('true', '1', 't')
+    insecure = is_insecure()
 
     if host and user and password:
         return VCenterCredentials(

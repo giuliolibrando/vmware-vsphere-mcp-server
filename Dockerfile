@@ -6,6 +6,9 @@ FROM python:3.12-slim
 # Set default environment variables
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONPATH=/app/src
+# Published ports only reach non-loopback listeners. The server refuses to
+# start on this address unless MCP_AUTH_TOKEN is set at runtime.
+ENV SERVER_HOST=0.0.0.0
 
 # Set the working directory
 WORKDIR /app

@@ -28,7 +28,8 @@ A comprehensive Model Context Protocol (MCP) server for VMware vSphere managemen
 
 ### Safety Features
 - **Confirmation System** - All destructive operations require explicit confirmation
-- **Optional Bearer Token Auth** - Restrict access to `/mcp` with `MCP_AUTH_TOKEN`
+- **Bearer Token Auth** - `MCP_AUTH_TOKEN` is required to listen on any non-loopback address
+- **vCenter Host Allow-List** - Credentials are only sent to `VCENTER_HOST` and `VCENTER_ALLOWED_HOSTS`
 - **Tool Allow-Listing** - Hide any tool from clients with `DISABLED_TOOLS` (e.g. read-only deployments)
 - **Error Handling** - Comprehensive error messages and troubleshooting
 - **Secure Authentication** - Environment-based credential management
@@ -48,7 +49,8 @@ A comprehensive Model Context Protocol (MCP) server for VMware vSphere managemen
 2. **Configure Environment**
 ```bash
 cp env.example .env
-# Edit .env with your vCenter credentials
+# Edit .env with your vCenter credentials and set MCP_AUTH_TOKEN,
+# for example to the output of: openssl rand -hex 32
 ```
 
 3. **Deploy with Docker**
@@ -69,12 +71,15 @@ VCENTER_USER=username@domain.local
 VCENTER_PASSWORD=your_password_here
 INSECURE=True
 
-# Server Configuration
-SERVER_HOST=0.0.0.0
+# Other vCenter hosts tools may contact (optional, comma-separated)
+VCENTER_ALLOWED_HOSTS=
+
+# Server Configuration (docker-compose.yml always uses 0.0.0.0 in the container)
+SERVER_HOST=127.0.0.1
 SERVER_PORT=8000
 
-# MCP Server Authentication (optional, leave empty to disable auth)
-MCP_AUTH_TOKEN=
+# MCP Server Authentication (required unless SERVER_HOST is loopback)
+MCP_AUTH_TOKEN=your_random_token_here
 
 # Tools to hide from clients (optional, comma-separated tool names)
 DISABLED_TOOLS=
@@ -82,6 +87,21 @@ DISABLED_TOOLS=
 
 > `.env` is excluded from both git (`.gitignore`) and the image build (`.dockerignore`).
 > Credentials are injected at runtime via `env_file`, never baked into the image layer.
+
+`INSECURE=True` turns off TLS certificate checks for every vCenter connection.
+When it is unset or `False`, certificates are verified.
+
+Docker Compose publishes port 8000 on `127.0.0.1` only. Set
+`MCP_PUBLISH_ADDRESS=0.0.0.0` in `.env` to reach it from other machines; the
+server speaks plain HTTP, so put a TLS reverse proxy in front of it.
+
+### Upgrading from earlier versions
+
+- Docker deployments must set `MCP_AUTH_TOKEN`, and clients must send it.
+- Outside Docker the server listens on `127.0.0.1` unless `SERVER_HOST` is set.
+- Tool calls with a `hostname` other than `VCENTER_HOST` are refused unless the
+  host is in `VCENTER_ALLOWED_HOSTS`.
+- pyVmomi and SOAP connections now verify certificates unless `INSECURE=True`.
 
 ### API Transport
 
@@ -96,8 +116,8 @@ Snapshot operations use SOAP because **vSphere 8 removed the REST snapshot endpo
 
 ### AnythingLLM Integration
 
-Add the following configuration to your `anythingllm_mcp_servers.json`. When
-`MCP_AUTH_TOKEN` is set, the same value must be supplied as `auth_token`:
+Add the following configuration to your `anythingllm_mcp_servers.json`, with
+the value of `MCP_AUTH_TOKEN` as `auth_token`:
 
 ```json
 {
@@ -106,7 +126,7 @@ Add the following configuration to your `anythingllm_mcp_servers.json`. When
       "name": "vSphere MCP Server",
       "type": "streamable",
       "url": "http://vsphere-mcp-server:8000/mcp",
-      "auth_token": null,
+      "auth_token": "your_random_token_here",
       "enabled": true
     }
   }
@@ -150,7 +170,7 @@ deployment for production use.
 ## Available Tools
 
 46 tools are exposed. `hostname` is optional everywhere and falls back to
-`VCENTER_HOST`.
+`VCENTER_HOST`; any other value must be listed in `VCENTER_ALLOWED_HOSTS`.
 
 ### Read-only VMware Tags
 
@@ -327,8 +347,9 @@ delete_vm(vm_id="MyServer", confirm=True)
 
 ### Bearer Token Authentication
 Set `MCP_AUTH_TOKEN` to require `Authorization: Bearer <token>` on every
-request to `/mcp`. Requests with a missing or wrong token get `401`. Leave the
-variable empty to disable authentication.
+request to `/mcp`. Requests with a missing or wrong token get `401`. Without a
+token the server only starts on a loopback address and only answers local
+requests.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/mcp \
@@ -337,6 +358,11 @@ curl -X POST http://127.0.0.1:8000/mcp \
   -H "Accept: application/json, text/event-stream" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}'
 ```
+
+### vCenter Host Allow-List
+Tools take an optional `hostname`, but the configured credentials are only ever
+sent to `VCENTER_HOST` and to hosts listed in `VCENTER_ALLOWED_HOSTS`
+(comma-separated). Any other value is refused before a connection is opened.
 
 ### Disabling Tools
 List tool names in `DISABLED_TOOLS` (comma-separated) to keep them from being

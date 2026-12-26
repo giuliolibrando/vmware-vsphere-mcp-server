@@ -7,6 +7,8 @@ from typing import Optional, List, Dict, Any
 from pyVim.connect import SmartConnect, Disconnect
 from pyVmomi import vim, vmodl
 
+from .credentials import is_insecure, resolve_vcenter_host
+
 
 class PyVmomiClient:
     """Context-managed pyVmomi connection to vCenter."""
@@ -18,7 +20,8 @@ class PyVmomiClient:
         password: str = None,
         port: int = 443,
     ):
-        self.host = host or os.environ.get("VCENTER_HOST")
+        # Raises ValueError before any credential is read or sent.
+        self.host = resolve_vcenter_host(host)
         self.user = user or os.environ.get("VCENTER_USER")
         self.password = password or os.environ.get("VCENTER_PASSWORD")
         self.port = int(os.environ.get("VCENTER_PORT", port))
@@ -31,10 +34,11 @@ class PyVmomiClient:
         return self._si
 
     def connect(self):
-        """Establish connection with SSL verification disabled."""
+        """Establish connection; INSECURE=True disables certificate checks."""
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        if is_insecure():
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
 
         self._si = SmartConnect(
             host=self.host,
