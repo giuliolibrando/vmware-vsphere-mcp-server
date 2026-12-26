@@ -5,17 +5,18 @@ import ssl
 from pyVim.connect import SmartConnect, Disconnect
 from pyVmomi import vim
 
+from .credentials import is_insecure, resolve_vcenter_host
+
 
 class SoapClient:
     """SOAP API client for vSphere operations not available in REST API."""
 
     def __init__(self, hostname=None):
-        if hostname is None:
-            hostname = os.environ.get('VCENTER_HOST')
-        self.hostname = hostname
+        # Raises ValueError before any credential is read or sent.
+        self.hostname = resolve_vcenter_host(hostname)
         self.username = os.environ.get('VCENTER_USER')
         self.password = os.environ.get('VCENTER_PASSWORD')
-        self.insecure = os.environ.get('INSECURE', 'True').lower() in ('true', '1', 't')
+        self.insecure = is_insecure()
         self.si = None
 
     def connect(self):

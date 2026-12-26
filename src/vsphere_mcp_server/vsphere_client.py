@@ -1,33 +1,28 @@
 """vSphere REST API client wrapper - Docker/Environment version."""
 
 import base64
-import os
 from typing import Any, Dict, Optional
 
 import requests
 import urllib3
 
-from .credentials import get_credentials, get_vcenter_credentials
+from .credentials import get_credentials, is_insecure, resolve_vcenter_host
 
 
 class VSphereClient:
     """vSphere REST API client with session management."""
 
     def __init__(self, hostname: str, verify_ssl: Optional[bool] = None):
-        self.hostname = hostname
-        self.base_url = f"https://{hostname}/rest"
+        # Raises ValueError before any credential is read or sent.
+        self.hostname = resolve_vcenter_host(hostname)
+        self.base_url = f"https://{self.hostname}/rest"
         self.session = requests.Session()
         self.session_token: Optional[str] = None
 
         # Determine SSL verification
         if verify_ssl is None:
-            # Check environment variable or default to False for enterprise environments
-            env_creds = get_vcenter_credentials(hostname)
-            if env_creds:
-                verify_ssl = not env_creds.insecure
-            else:
-                verify_ssl = os.environ.get('INSECURE', 'True').lower() in ('true', '1', 't')
-        
+            verify_ssl = not is_insecure()
+
         if not verify_ssl:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             self.session.verify = False

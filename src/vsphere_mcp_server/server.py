@@ -1,10 +1,14 @@
 """vSphere MCP Server - Main server implementation - Docker/Environment version."""
 
+import hmac
+import ipaddress
 import os
 import re
+import sys
 import time
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
@@ -56,8 +60,31 @@ def _tool(annotations: ToolAnnotations):
     return decorator
 
 
+def _is_loopback(host: str | None) -> bool:
+    """True for localhost and literal loopback addresses."""
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_loopback_host_header(value: str) -> bool:
+    try:
+        return _is_loopback(urlsplit(f"//{value}").hostname)
+    except ValueError:
+        return False
+
+
 class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
-    """Middleware that validates Bearer token on all requests."""
+    """Require the Bearer token or, when none is set, a loopback caller.
+
+    The tokenless mode also checks the Host header, so that a web page
+    cannot reach the local server through DNS rebinding.
+    """
 
     def __init__(self, app, token: str | None = None):
         super().__init__(app)
@@ -66,9 +93,27 @@ class BearerTokenAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         if self.token:
             auth_header = request.headers.get("Authorization", "")
-            if not auth_header.startswith("Bearer ") or auth_header[7:] != self.token:
+            if not hmac.compare_digest(auth_header.encode(),
+                                       f"Bearer {self.token}".encode()):
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
+        elif not (request.client and _is_loopback(request.client.host)
+                  and _is_loopback_host_header(request.headers.get("host", ""))):
+            return JSONResponse(
+                {"error": "Forbidden: set MCP_AUTH_TOKEN to allow non-local access"},
+                status_code=403)
         return await call_next(request)
+
+
+def _url_part(value: str) -> str:
+    """Check a caller-supplied vSphere ID before it goes into a REST URL.
+
+    Without this, an ID such as "vm-1/power/stop?x=" would reach a different
+    endpoint than the tool's own, bypassing DISABLED_TOOLS. Refusing is safer
+    than percent-encoding, which a proxy or vCenter may decode again.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]+", value) or value in (".", ".."):
+        raise ValueError(f"invalid vSphere identifier {value!r}")
+    return value
 
 
 def _handle_error(e: Exception, operation: str) -> str:
@@ -154,7 +199,7 @@ def list_vms(
                   "value": "vmware_prod_store"}]
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         filters: list of {field, op, value} conditions, ANDed
         group_by: return only a count distribution of this field
         fields: fields shown per VM (default: name, power_state, guest_os)
@@ -212,7 +257,7 @@ def get_vm_details(vm_id: str, hostname: Optional[str] = None) -> str:
 
     Args:
         vm_id: Virtual machine ID or name
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get('VCENTER_HOST')
@@ -237,7 +282,7 @@ def get_vm_details(vm_id: str, hostname: Optional[str] = None) -> str:
 
             vm_id = vm_id_found
 
-        response = client.get(f"vcenter/vm/{vm_id}")
+        response = client.get(f"vcenter/vm/{_url_part(vm_id)}")
         vm = response.get("value", {})
 
         if not vm:
@@ -279,7 +324,7 @@ def power_on_vm(vm_id: str, hostname: Optional[str] = None) -> str:
 
     Args:
         vm_id: Virtual machine ID
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get('VCENTER_HOST')
@@ -287,7 +332,7 @@ def power_on_vm(vm_id: str, hostname: Optional[str] = None) -> str:
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        client.post(f"vcenter/vm/{vm_id}/power/start")
+        client.post(f"vcenter/vm/{_url_part(vm_id)}/power/start")
         return "Power on initiated for VM " + vm_id
 
     except (ConnectionError, ValueError, KeyError) as e:
@@ -302,7 +347,7 @@ def power_off_vm(vm_id: str, hostname: Optional[str] = None) -> str:
 
     Args:
         vm_id: Virtual machine ID
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get('VCENTER_HOST')
@@ -310,7 +355,7 @@ def power_off_vm(vm_id: str, hostname: Optional[str] = None) -> str:
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        client.post(f"vcenter/vm/{vm_id}/power/stop")
+        client.post(f"vcenter/vm/{_url_part(vm_id)}/power/stop")
         return f"Power off initiated for VM {vm_id}"
 
     except (ConnectionError, ValueError, KeyError) as e:
@@ -357,7 +402,7 @@ def list_hosts(
         "op": "lt", "value": 2}]
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         filters: list of {field, op, value} conditions, ANDed
         group_by: return only a count distribution of this field
         fields: fields shown per host (default: name, connection_state, esxi_version)
@@ -418,7 +463,7 @@ def get_host_details(hostname: Optional[str] = None, host_id: Optional[str] = No
     membership, and live quickStats.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         host_id: ESXi host ID (host-###) or name
     """
     if not hostname:
@@ -465,7 +510,7 @@ def list_datacenters(hostname: Optional[str] = None) -> str:
     """List all datacenters.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get("VCENTER_HOST")
@@ -496,7 +541,7 @@ def get_datacenter_details(hostname: Optional[str] = None, datacenter_id: Option
     """Get detailed information about a datacenter.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         datacenter_id: Datacenter ID
     """
     if not hostname:
@@ -505,7 +550,7 @@ def get_datacenter_details(hostname: Optional[str] = None, datacenter_id: Option
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        response = client.get(f"vcenter/datacenter/{datacenter_id}")
+        response = client.get(f"vcenter/datacenter/{_url_part(datacenter_id)}")
         dc = response.get("value", {})
 
         if not dc:
@@ -550,7 +595,7 @@ def list_datastores(
       Fullest first: sort_by="free_pct", descending=false
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         filters: list of {field, op, value} conditions, ANDed
         group_by: return only a count distribution of this field
         fields: fields shown per datastore (default: name, type, capacity_gb, free_gb, free_pct)
@@ -613,7 +658,7 @@ def get_datastore_details(hostname: Optional[str] = None, datastore_id: Optional
     """Get detailed information about a datastore.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         datastore_id: Datastore ID
     """
     if not hostname:
@@ -622,7 +667,7 @@ def get_datastore_details(hostname: Optional[str] = None, datastore_id: Optional
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        response = client.get(f"vcenter/datastore/{datastore_id}")
+        response = client.get(f"vcenter/datastore/{_url_part(datastore_id)}")
         ds = response.get("value", {})
 
         if not ds:
@@ -664,7 +709,7 @@ def list_folders(hostname: Optional[str] = None, folder_type: str = "VIRTUAL_MAC
     """List folders by type.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         folder_type: Folder type (VIRTUAL_MACHINE, HOST, DATACENTER, DATASTORE, NETWORK)
         name_contains: only folders whose name contains this (case-insensitive)
         limit: max folders shown (default 50; 0 = unlimited)
@@ -675,7 +720,7 @@ def list_folders(hostname: Optional[str] = None, folder_type: str = "VIRTUAL_MAC
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        response = client.get(f"vcenter/folder?filter.type={folder_type}")
+        response = client.get(f"vcenter/folder?filter.type={_url_part(folder_type)}")
         folders = response.get("value", [])
         if name_contains:
             folders = [f for f in folders
@@ -708,7 +753,7 @@ def get_folder_details(hostname: Optional[str] = None, folder_id: Optional[str] 
     """Get detailed information about a folder.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         folder_id: Folder ID
     """
     if not hostname:
@@ -717,7 +762,7 @@ def get_folder_details(hostname: Optional[str] = None, folder_id: Optional[str] 
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        response = client.get(f"vcenter/folder/{folder_id}")
+        response = client.get(f"vcenter/folder/{_url_part(folder_id)}")
         folder = response.get("value", {})
 
         if not folder:
@@ -768,7 +813,7 @@ def list_networks(
       Most-used networks first: sort_by="vm_count"
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         filters: list of {field, op, value} conditions, ANDed
         group_by: return only a count distribution of this field
         fields: fields shown per network (default: name, type, vlan_id)
@@ -832,7 +877,7 @@ def get_network_details(hostname: Optional[str] = None, network_id: Optional[str
     """Get detailed information about a network.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         network_id: Network ID
     """
     if not hostname:
@@ -841,7 +886,7 @@ def get_network_details(hostname: Optional[str] = None, network_id: Optional[str
             return "Error: No hostname provided and VCENTER_HOST not set in environment"
     client = VSphereClient(hostname)
     try:
-        response = client.get(f"vcenter/network/{network_id}")
+        response = client.get(f"vcenter/network/{_url_part(network_id)}")
         network = response.get("value", {})
 
         if not network:
@@ -877,7 +922,7 @@ def get_vlan_info(hostname: Optional[str] = None, vlan_query: str = "") -> str:
     """Get information about a VLAN by name or VLAN ID.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         vlan_query: VLAN name (e.g., v1306-MEL03-Secure-Management) or VLAN ID (e.g., 1306)
     """
     if not hostname:
@@ -944,7 +989,7 @@ def list_vlans(hostname: Optional[str] = None) -> str:
     """Extract and list VLAN information from network names.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get("VCENTER_HOST")
@@ -997,7 +1042,7 @@ def get_vm_disk_usage(hostname: Optional[str] = None, limit: int = 15) -> str:
     datastore placement.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         limit: number of VMs shown (default 15; 0 = all)
     """
     if not hostname:
@@ -1031,7 +1076,7 @@ def get_vm_storage_info(hostname: Optional[str] = None, vm_id: Optional[str] = N
     filters/sort_by/fields.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         vm_id: Virtual machine ID or name (optional)
         limit: number of VMs shown in the overview (default 15; 0 = all)
     """
@@ -1071,7 +1116,7 @@ def get_vm_storage_info(hostname: Optional[str] = None, vm_id: Optional[str] = N
                 return f"Virtual machine '{vm_id}' not found by name"
             vm_id = vm_id_found
 
-        vm_details = client.get(f"vcenter/vm/{vm_id}")
+        vm_details = client.get(f"vcenter/vm/{_url_part(vm_id)}")
         vm_data = vm_details.get("value", {})
 
         result = f"Storage Information for {vm_data.get('name', vm_id)} (ID: {vm_id}):\n\n"
@@ -1108,7 +1153,7 @@ def get_datastore_usage(hostname: Optional[str] = None) -> str:
     """Get datastore usage information to identify potential storage issues.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get('VCENTER_HOST')
@@ -1173,7 +1218,7 @@ def get_vm_performance_info(hostname: Optional[str] = None, limit: int = 15) -> 
     filters/sort_by/fields.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         limit: number of VMs shown (default 15; 0 = all)
     """
     if not hostname:
@@ -1206,7 +1251,7 @@ def get_host_performance_info(hostname: Optional[str] = None, limit: int = 25) -
     capacity. For other views use list_hosts with filters/sort_by/fields.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         limit: number of hosts shown (default 25; 0 = all)
     """
     if not hostname:
@@ -1240,7 +1285,7 @@ def get_vms_with_high_resource_usage(hostname: Optional[str] = None,
     queries use list_vms with filters/sort_by.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         cpu_threshold: minimum vCPU count to report (default 8)
         memory_gb_threshold: minimum memory in GB to report (default 16)
         limit: max VMs per section (default 15; 0 = all)
@@ -1320,7 +1365,7 @@ def list_vm_snapshots(
 
     Args:
         vm_id: Virtual machine ID (vm-###) or name; omit to query across all VMs
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         filters: list of {field, op, value} conditions, ANDed (fleet mode)
         group_by: return only a count distribution of this field (fleet mode)
         fields: fields shown per snapshot (default: name, vm_name, age_days, created) (fleet mode)
@@ -1385,7 +1430,7 @@ def create_vm_snapshot(vm_id: str, snapshot_name: str, description: str = "",
         memory: Also capture the VM's memory state (powered-on VMs only)
         quiesce: Quiesce the guest filesystem via VMware Tools (needs
             running tools; ignored for powered-off VMs)
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get('VCENTER_HOST')
@@ -1423,7 +1468,7 @@ def list_templates(hostname: Optional[str] = None) -> str:
     """List all VM templates.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get('VCENTER_HOST')
@@ -1470,7 +1515,7 @@ def get_vm_events(vm_id: str, hostname: Optional[str] = None) -> str:
 
     Args:
         vm_id: Virtual machine ID (vm-###) or name
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get('VCENTER_HOST')
@@ -1523,7 +1568,7 @@ def get_alarms(hostname: Optional[str] = None) -> str:
     alarms endpoint, so this works the same on vCenter 7.0 and 8.0.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get('VCENTER_HOST')
@@ -1569,7 +1614,7 @@ def get_port_groups(hostname: Optional[str] = None, limit: int = 50) -> str:
     filters/group_by.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         limit: max port groups shown (default 50; 0 = unlimited)
     """
     if not hostname:
@@ -1614,7 +1659,7 @@ def generate_vm_report(hostname: Optional[str] = None) -> str:
     filters, group_by, or sort_by.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get('VCENTER_HOST')
@@ -1687,7 +1732,7 @@ def get_resource_utilization_summary(hostname: Optional[str] = None) -> str:
     totals.
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get('VCENTER_HOST')
@@ -1757,7 +1802,7 @@ def bulk_power_operations(operation: str, vm_list: str, hostname: Optional[str] 
     Args:
         operation: Power operation ('on', 'off', 'restart')
         vm_list: Comma-separated list of VM names or IDs
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not hostname:
         hostname = os.environ.get('VCENTER_HOST')
@@ -1789,13 +1834,13 @@ def bulk_power_operations(operation: str, vm_list: str, hostname: Optional[str] 
             
             try:
                 if operation == 'on':
-                    client.post(f"vcenter/vm/{vm_id}/power/start")
+                    client.post(f"vcenter/vm/{_url_part(vm_id)}/power/start")
                     results.append(f"✅ {vm_name}: Power on initiated")
                 elif operation == 'off':
-                    client.post(f"vcenter/vm/{vm_id}/power/stop")
+                    client.post(f"vcenter/vm/{_url_part(vm_id)}/power/stop")
                     results.append(f"✅ {vm_name}: Power off initiated")
                 elif operation == 'restart':
-                    client.post(f"vcenter/vm/{vm_id}/power/reset")
+                    client.post(f"vcenter/vm/{_url_part(vm_id)}/power/reset")
                     results.append(f"✅ {vm_name}: Restart initiated")
             except Exception as e:
                 results.append(f"❌ {vm_name}: Error - {str(e)}")
@@ -1821,7 +1866,7 @@ def revert_vm_snapshot(vm_id: str, snapshot_name: str, confirm: bool = False, ho
         vm_id: Virtual machine ID or name
         snapshot_name: Name of the snapshot to revert to
         confirm: Must be True to proceed (reverting discards current disk state)
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not confirm:
         return f"⚠️  DESTRUCTIVE OPERATION: Revert VM {vm_id} to snapshot '{snapshot_name}'\n\nCurrent disk state will be discarded. This cannot be undone!\n\nTo proceed, call this function again with confirm=True"
@@ -1851,7 +1896,7 @@ def delete_vm_snapshot(vm_id: str, snapshot_id: str, confirm: bool = False, host
         vm_id: Virtual machine ID (vm-###) or name
         snapshot_id: Snapshot ID (snapshot-###) or snapshot name
         confirm: Must be True to proceed with deletion
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not confirm:
         return f"⚠️  DESTRUCTIVE OPERATION: Delete snapshot {snapshot_id} for VM {vm_id}\n\nThis operation cannot be undone!\n\nTo proceed, call this function again with confirm=True"
@@ -1898,7 +1943,7 @@ def delete_vm(vm_id: str, confirm: bool = False, hostname: Optional[str] = None)
     Args:
         vm_id: Virtual machine ID or name
         confirm: Must be True to proceed with deletion
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not confirm:
         return f"⚠️  DESTRUCTIVE OPERATION: Delete VM {vm_id}\n\nThis operation will permanently delete the virtual machine and all its data!\nThis operation cannot be undone!\n\nTo proceed, call this function again with confirm=True"
@@ -1926,7 +1971,7 @@ def delete_vm(vm_id: str, confirm: bool = False, hostname: Optional[str] = None)
             vm_id = vm_id_found
         
         # Delete VM
-        client.delete(f"vcenter/vm/{vm_id}")
+        client.delete(f"vcenter/vm/{_url_part(vm_id)}")
         return f"✅ VM {vm_id} deleted successfully"
         
     except (ConnectionError, ValueError, KeyError) as e:
@@ -1944,7 +1989,7 @@ def modify_vm_resources(vm_id: str, cpu_count: Optional[int] = None, memory_gb: 
         cpu_count: New CPU count (optional)
         memory_gb: New memory in GB (optional)
         confirm: Must be True to proceed with modification
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not confirm:
         changes = []
@@ -1990,7 +2035,7 @@ def modify_vm_resources(vm_id: str, cpu_count: Optional[int] = None, memory_gb: 
             modification_data["memory"] = {"size_MiB": memory_gb * 1024}
         
         # Apply modifications
-        client.patch(f"vcenter/vm/{vm_id}", modification_data)
+        client.patch(f"vcenter/vm/{_url_part(vm_id)}", modification_data)
         
         changes = []
         if cpu_count is not None:
@@ -2013,7 +2058,7 @@ def bulk_delete_vms(vm_list: str, confirm: bool = False, hostname: Optional[str]
     Args:
         vm_list: Comma-separated list of VM names or IDs
         confirm: Must be True to proceed with deletion
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not confirm:
         vm_names = [name.strip() for name in vm_list.split(',')]
@@ -2045,7 +2090,7 @@ def bulk_delete_vms(vm_list: str, confirm: bool = False, hostname: Optional[str]
                 continue
             
             try:
-                client.delete(f"vcenter/vm/{vm_id}")
+                client.delete(f"vcenter/vm/{_url_part(vm_id)}")
                 results.append(f"✅ {vm_name}: Deleted successfully")
             except Exception as e:
                 results.append(f"❌ {vm_name}: Error - {str(e)}")
@@ -2069,7 +2114,7 @@ def force_power_off_vm(vm_id: str, confirm: bool = False, hostname: Optional[str
     Args:
         vm_id: Virtual machine ID or name
         confirm: Must be True to proceed with force power off
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment if not provided)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not confirm:
         return f"⚠️  DESTRUCTIVE OPERATION: Force Power Off VM {vm_id}\n\nThis operation will immediately power off the VM without graceful shutdown!\nThis is equivalent to pulling the power cord and may cause data loss!\n\nTo proceed, call this function again with confirm=True"
@@ -2097,7 +2142,7 @@ def force_power_off_vm(vm_id: str, confirm: bool = False, hostname: Optional[str
             vm_id = vm_id_found
         
         # Force power off
-        client.post(f"vcenter/vm/{vm_id}/power/stop")
+        client.post(f"vcenter/vm/{_url_part(vm_id)}/power/stop")
         return f"⚠️  VM {vm_id} force powered off (equivalent to pulling power cord)"
         
     except (ConnectionError, ValueError, KeyError) as e:
@@ -2114,7 +2159,7 @@ def list_datacenters_pyvmomi(hostname: Optional[str] = None) -> str:
     """List all datacenters using pyVmomi (direct SOAP connection).
 
     Args:
-        hostname: vSphere hostname (optional, uses VCENTER_HOST from environment)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     client = PyVmomiClient(host=hostname)
     try:
@@ -2168,7 +2213,7 @@ def list_clusters_pyvmomi(
     Args:
         datacenter: Datacenter name (required for the basic listing;
             optional when using filters/group_by/fields/sort_by)
-        hostname: vSphere hostname (optional)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
         filters: list of {field, op, value} conditions, ANDed
         group_by: return only a count distribution of this field
         fields: fields shown per cluster (default: name, host_count, drs_enabled, ha_enabled)
@@ -2224,7 +2269,7 @@ def find_template_pyvmomi(name: str, datacenter: Optional[str] = None, hostname:
     Args:
         name: Template name (full or partial, case-insensitive)
         datacenter: Datacenter name to scope search (optional)
-        hostname: vSphere hostname (optional)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     client = PyVmomiClient(host=hostname)
     try:
@@ -2305,7 +2350,7 @@ def clone_vm(
                            (required for cross-DC cloning)
         network_name: Network/portgroup name to attach (optional)
         confirm: Must be True to proceed
-        hostname: vSphere hostname (optional)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     if not confirm:
         return (
@@ -2468,7 +2513,7 @@ def get_vm_networks_pyvmomi(vm_name: str, hostname: Optional[str] = None) -> str
 
     Args:
         vm_name: VM name
-        hostname: vSphere hostname (optional)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
     client = PyVmomiClient(host=hostname)
     try:
@@ -2501,10 +2546,19 @@ def get_vm_networks_pyvmomi(vm_name: str, hostname: Optional[str] = None) -> str
         client.close()
 
 
+def _auth_token() -> str | None:
+    return os.environ.get("MCP_AUTH_TOKEN", "").strip() or None
+
+
+def _build_http_app():
+    """Streamable HTTP app; access control is always installed."""
+    http_app = mcp.streamable_http_app()
+    http_app.add_middleware(BearerTokenAuthMiddleware, token=_auth_token())
+    return http_app
+
+
 def main() -> None:
     """Main entry point for the MCP server."""
-    import os
-    import sys
     import uvicorn
 
     # A typo in DISABLED_TOOLS would silently leave that tool enabled.
@@ -2545,16 +2599,20 @@ def main() -> None:
         return
 
     # Configure FastMCP settings for streamable HTTP transport
-    mcp.settings.host = os.getenv("SERVER_HOST", "0.0.0.0")
+    mcp.settings.host = os.environ.get("SERVER_HOST", "").strip() or "127.0.0.1"
+    if not _auth_token() and not _is_loopback(mcp.settings.host):
+        print(
+            f"Error: refusing to listen on {mcp.settings.host} without "
+            "authentication. Set MCP_AUTH_TOKEN (e.g. `openssl rand -hex 32`), "
+            "or set SERVER_HOST=127.0.0.1 for local-only access.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     mcp.settings.port = int(os.getenv("SERVER_PORT", "8000"))
     mcp.settings.stateless_http = False
     mcp.settings.json_response = True  # Return JSON instead of SSE for simpler parsing
 
-    # Build the app first, then optionally add auth middleware
-    starlette_app = mcp.streamable_http_app()
-    auth_token = os.getenv("MCP_AUTH_TOKEN")
-    if auth_token:
-        starlette_app.add_middleware(BearerTokenAuthMiddleware, token=auth_token)
+    starlette_app = _build_http_app()
 
     # Run with uvicorn directly (not mcp.run, which would create a new app)
     config = uvicorn.Config(
@@ -2567,7 +2625,7 @@ def main() -> None:
 
 
 # Export the Starlette/FastAPI app for testing and external use
-app = mcp.streamable_http_app()
+app = _build_http_app()
 
 
 if __name__ == "__main__":

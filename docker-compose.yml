@@ -7,9 +7,10 @@ services:
       dockerfile: Dockerfile
     container_name: vsphere-mcp-server
     
-    # Expose port for HTTP server
+    # Expose port for HTTP server. Published on this machine only; set
+    # MCP_PUBLISH_ADDRESS=0.0.0.0 to reach it from other hosts.
     ports:
-      - "8000:8000"
+      - "${MCP_PUBLISH_ADDRESS:-127.0.0.1}:8000:8000"
     
     # Load ALL variables from .env file (including host, user, password)
     env_file:
@@ -26,7 +27,8 @@ services:
       # Server configuration
       - SERVER_HOST=0.0.0.0
       - SERVER_PORT=8000
-      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN}
+      # Required: the server refuses to listen on 0.0.0.0 without it
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:?set MCP_AUTH_TOKEN in .env (openssl rand -hex 32)}
 
     # Restart container in case of error
     restart: unless-stopped
