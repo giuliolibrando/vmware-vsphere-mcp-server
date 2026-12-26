@@ -69,7 +69,7 @@ class TaggingClient:
         category_id = self._resolve(self.list_categories(), category, 'Category')['id']
         return self._tags(self.client.post(
             f"{self.ROOT}/tag/id:{url_part(category_id)}"
-            '?~action=list-tags-for-category')['value'])
+            '?~action=list-tags-for-category', {'category_id': category_id})['value'])
 
     def _find_tag(self, selector, category):
         if category is None and selector.startswith(self.TAG_ID_PREFIX):

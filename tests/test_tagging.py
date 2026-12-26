@@ -116,6 +116,8 @@ class TaggingTests(unittest.TestCase):
         paths = [c.args[0] for c in self.client.get.call_args_list]
         self.assertIn(f'{ROOT}/tag/id:t1', paths)
         self.assertNotIn(f'{ROOT}/tag/id:t2', paths)
+        self.client.post.assert_called_once_with(
+            f'{ROOT}/tag/id:c1?~action=list-tags-for-category', {'category_id': 'c1'})
 
     def test_tag_id_is_read_directly(self):
         tag_id = f'{TaggingClient.TAG_ID_PREFIX}1234-5678:GLOBAL'
