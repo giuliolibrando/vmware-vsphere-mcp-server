@@ -25,7 +25,8 @@ from .pyvmomi_client import PyVmomiClient
 from .soap_client import SoapClient
 from .inventory import (FilterCondition, aggregate, fetch_inventory,
                         find_object, flatten_snapshot_tree, match_snapshot,
-                        run_inventory_query, sort_rows)
+                        run_inventory_query, sort_rows, tools_cbt_detail,
+                        tools_cbt_report)
 from pyVmomi import vim, vmodl
 
 # Initialize MCP server
@@ -210,7 +211,10 @@ def list_vms(
 
     Queryable fields: name, vm_id, power_state, connection_state, guest_os,
     guest_os_running, hardware_version, cpu_count, memory_mb, template,
-    tools_status, tools_version, ip_address, guest_hostname, uuid,
+    tools_status, tools_version, tools_installed, tools_running_status,
+    tools_version_status, cbt_enabled (VM-level ctkEnabled), cbt_status
+    (enabled/partial/disabled), cbt_enabled_disks, cbt_disabled_disks
+    (disk addresses like scsi0:0), ip_address, guest_hostname, uuid,
     annotation, host, cluster, storage_committed_gb, storage_provisioned_gb,
     disk_count, snapshot_count, boot_time, cpu_usage_mhz, memory_usage_gb,
     uptime_days, networks, network_count, datastores, datastore_count.
@@ -360,6 +364,54 @@ def get_vm_details(vm_id: str, hostname: Optional[str] = None) -> str:
         return _handle_error(e, f"getting VM {vm_id} details")
     finally:
         client.close()
+
+
+@_tool(_READ_ONLY)
+def check_vm_tools_and_cbt(vm_id: Optional[str] = None,
+                           only_issues: bool = False, limit: int = 50,
+                           hostname: Optional[str] = None) -> str:
+    """Check whether VMware Tools is installed and Changed Block Tracking
+    (CBT) is enabled, for one VM or across all VMs. Changes nothing.
+
+    With vm_id: Tools state, the VM-level ctkEnabled flag, and the flag of
+    every virtual disk (e.g. scsi0:0.ctkEnabled).
+
+    Without vm_id: counts across all VMs, then one row per VM.
+
+    CBT status is "enabled" only when the VM flag and all disk flags are
+    set, "partial" when some are, "disabled" when none is. "unknown" (or
+    None in rows) means vCenter did not return the setting. Tools state on
+    a powered-off VM is the last one reported, and may be missing or stale.
+    To filter on other fields too, use list_vms with tools_installed and
+    cbt_status.
+
+    Args:
+        vm_id: Virtual machine ID (vm-###) or name; omit to check all VMs
+        only_issues: all-VM mode: list only VMs where Tools is not confirmed
+            installed or CBT is not fully enabled
+        limit: all-VM mode: max VMs listed (default 50; 0 = unlimited)
+        hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
+    """
+    hostname = hostname or os.environ.get("VCENTER_HOST")
+    if not hostname:
+        return "Error: No hostname provided and VCENTER_HOST not set in environment"
+
+    pv_client = None
+    try:
+        pv_client = PyVmomiClient(host=hostname)
+        if vm_id is None:
+            return tools_cbt_report(pv_client, only_issues=only_issues,
+                                    limit=limit)
+        vm, error = find_object(pv_client, "vm", vm_id, "vm-")
+        if vm is None:
+            return error or f"VM '{vm_id}' not found"
+        return tools_cbt_detail(vm)
+    except Exception as e:
+        target = f"VM {vm_id}" if vm_id else "all VMs"
+        return _handle_error(e, f"checking VMware Tools and CBT for {target}")
+    finally:
+        if pv_client is not None:
+            pv_client.close()
 
 
 @_tool(_mutating(destructive=False, idempotent=True))

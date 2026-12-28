@@ -10,6 +10,7 @@ A comprehensive Model Context Protocol (MCP) server for VMware vSphere managemen
 - **Power Operations** - Start, stop, restart VMs
 - **Resource Monitoring** - CPU, RAM, and network utilization
 - **Storage Information** - Disk usage and datastore details
+- **Tools & CBT Check** - VMware Tools installation and Changed Block Tracking flags
 
 ### Advanced Operations
 - **Snapshot Management** - Create, list, delete and **revert** VM snapshots
@@ -169,7 +170,7 @@ deployment for production use.
 
 ## Available Tools
 
-46 tools are exposed. `hostname` is optional everywhere and falls back to
+47 tools are exposed. `hostname` is optional everywhere and falls back to
 `VCENTER_HOST`; any other value must be listed in `VCENTER_ALLOWED_HOSTS`.
 
 ### Read-only VMware Tags
@@ -200,8 +201,20 @@ Tagging uses the CIS REST API under `/rest/com/vmware/cis/tagging`. Association 
 |------|-------------|------------|
 | `list_vms` | List all virtual machines | `hostname` |
 | `get_vm_details` | Get detailed VM information | `vm_id`, `hostname` |
+| `check_vm_tools_and_cbt` | Check VMware Tools and Changed Block Tracking (read-only) | `vm_id` (optional; omit for all VMs), `only_issues`, `limit`, `hostname` |
 | `power_on_vm` | Power on a virtual machine | `vm_id`, `hostname` |
 | `power_off_vm` | Power off a virtual machine | `vm_id`, `hostname` |
+
+`check_vm_tools_and_cbt` reads the VM-level `ctkEnabled` flag and each disk's
+flag (e.g. `scsi0:0.ctkEnabled`; SATA, NVMe and IDE disks too). CBT is
+`enabled` only when all of them are set, `partial` when some are, and
+`disabled` when none is. Values vCenter does not return are shown as unknown,
+never as disabled. Tools state on a powered-off VM may be missing or stale.
+
+```python
+check_vm_tools_and_cbt(vm_id="web-server-01")
+check_vm_tools_and_cbt(only_issues=True)
+```
 
 ### Infrastructure Management
 | Tool | Description | Parameters |
@@ -310,6 +323,10 @@ Examples:
   `list_vms(group_by="networks")` for the VM count per portgroup
 - VMs attached to any DMZ portgroup:
   `list_vms(filters=[{"field": "networks", "op": "contains", "value": "DMZ"}])`
+- Powered-on VMs without VMware Tools:
+  `list_vms(filters=[{"field": "tools_installed", "op": "eq", "value": false}, {"field": "power_state", "op": "eq", "value": "poweredOn"}])`
+- VMs whose CBT is not fully enabled, and the disks missing it:
+  `list_vms(filters=[{"field": "cbt_status", "op": "ne", "value": "enabled"}], fields=["name", "cbt_status", "cbt_disabled_disks"])`
 - VMs stored on a specific datastore:
   `list_vms(filters=[{"field": "datastores", "op": "eq", "value": "prod_store"}])`
 - Hosts mounting fewer than two datastores:

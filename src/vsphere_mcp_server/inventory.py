@@ -267,6 +267,85 @@ def _vm_disk_count(props, ctx):
                if isinstance(device, vim.vm.device.VirtualDisk))
 
 
+def _tools_installed(props, ctx):
+    """True/False, or None when the guest info is not readable.
+
+    toolsVersionStatus2 is preferred: toolsStatus is deprecated. open-vm-tools
+    reports guestToolsUnmanaged, which counts as installed.
+    """
+    status = props.get("guest.toolsVersionStatus2")
+    if status:
+        return str(status) != "guestToolsNotInstalled"
+    status = props.get("guest.toolsStatus")
+    return str(status) != "toolsNotInstalled" if status else None
+
+
+_DISK_BUS_PREFIXES = (
+    (vim.vm.device.VirtualSCSIController, "scsi"),
+    (vim.vm.device.VirtualSATAController, "sata"),
+    (vim.vm.device.VirtualNVMEController, "nvme"),
+    (vim.vm.device.VirtualIDEController, "ide"),
+)
+
+
+def _is_true(value) -> bool:
+    return str(value).strip().lower() == "true"
+
+
+def cbt_disks(props):
+    """Per-disk Changed Block Tracking flags, or None when not readable.
+
+    Each virtual disk is matched to its <bus><n>:<unit>.ctkEnabled advanced
+    setting (e.g. scsi0:0.ctkEnabled); a missing setting means disabled.
+    """
+    devices = props.get("config.hardware.device")
+    extra_config = props.get("config.extraConfig")
+    if devices is None or extra_config is None:
+        return None
+    options = {option.key.lower(): option.value for option in extra_config}
+    controllers = {
+        device.key: f"{prefix}{device.busNumber}"
+        for device in devices
+        for controller_type, prefix in _DISK_BUS_PREFIXES
+        if isinstance(device, controller_type)
+    }
+    disks = []
+    for device in devices:
+        if not isinstance(device, vim.vm.device.VirtualDisk):
+            continue
+        bus = controllers.get(device.controllerKey, "unknown")
+        address = f"{bus}:{device.unitNumber}"
+        disks.append({
+            "address": address,
+            "label": getattr(device.deviceInfo, "label", None),
+            "enabled": _is_true(options.get(f"{address}.ctkenabled")),
+        })
+    return disks
+
+
+def _cbt_disk_list(enabled):
+    def extract(props, ctx):
+        disks = cbt_disks(props)
+        if disks is None:
+            return None
+        return [d["address"] for d in disks if d["enabled"] is enabled]
+    return {"paths": ["config.hardware.device", "config.extraConfig"],
+            "extract": extract}
+
+
+def _cbt_status(props, ctx):
+    """enabled: the VM flag and every disk flag are set; disabled: none is;
+    partial: anything between; None: not readable."""
+    vm_flag = props.get("config.changeTrackingEnabled")
+    disks = cbt_disks(props)
+    if vm_flag is None or disks is None:
+        return None
+    flags = [vm_flag] + [disk["enabled"] for disk in disks]
+    if all(flags):
+        return "enabled"
+    return "partial" if any(flags) else "disabled"
+
+
 def _network_vlan(props, ctx):
     # Plain VLAN ID on a distributed portgroup only; trunk/PVLAN and standard
     # portgroups yield None (best-effort per spec).
@@ -289,6 +368,20 @@ VM_FIELDS = {
     "template": _direct("config.template"),
     "tools_status": _direct("guest.toolsStatus", str),
     "tools_version": _direct("guest.toolsVersion"),
+    "tools_installed": {
+        "paths": ["guest.toolsVersionStatus2", "guest.toolsStatus"],
+        "extract": _tools_installed,
+    },
+    "tools_running_status": _direct("guest.toolsRunningStatus", str),
+    "tools_version_status": _direct("guest.toolsVersionStatus2", str),
+    "cbt_enabled": _direct("config.changeTrackingEnabled"),
+    "cbt_status": {
+        "paths": ["config.changeTrackingEnabled", "config.hardware.device",
+                  "config.extraConfig"],
+        "extract": _cbt_status,
+    },
+    "cbt_enabled_disks": _cbt_disk_list(True),
+    "cbt_disabled_disks": _cbt_disk_list(False),
     "ip_address": _direct("guest.ipAddress"),
     "guest_hostname": _direct("guest.hostName"),
     "uuid": _direct("config.uuid"),
@@ -684,3 +777,62 @@ def run_inventory_query(client, object_type, filters=None, group_by=None,
     if sort_by:
         matched = sort_rows(matched, sort_by, descending)
     return format_rows(matched, display_fields, total, cfg["label"], limit)
+
+
+# ── VMware Tools / Changed Block Tracking check ──────────────────
+
+_TOOLS_CBT_FIELDS = ["name", "vm_id", "power_state", "tools_installed",
+                     "tools_running_status", "cbt_status", "cbt_enabled",
+                     "cbt_disabled_disks"]
+
+
+def tools_cbt_report(client, only_issues=False, limit=50):
+    """Tools/CBT counts across all VMs, then one row per VM."""
+    rows = fetch_inventory(client, "vm", _TOOLS_CBT_FIELDS)
+    total = len(rows)
+    lines = []
+    for field in ("tools_installed", "cbt_status"):
+        lines += [format_distribution(aggregate(rows, field), field, "VMs"), ""]
+    if only_issues:
+        # Unreadable values stay in: they are not a confirmed pass.
+        rows = [row for row in rows if row["tools_installed"] is not True
+                or row["cbt_status"] != "enabled"]
+    rows = sort_rows(rows, "name", descending=False)
+    lines.append(format_rows(rows, _TOOLS_CBT_FIELDS, total, "VMs", limit))
+    return "\n".join(lines)
+
+
+def tools_cbt_detail(vm):
+    """Tools state and every ctkEnabled flag of one VM."""
+    config, guest = vm.config, vm.guest
+    props = {
+        "guest.toolsStatus": getattr(guest, "toolsStatus", None),
+        "guest.toolsVersionStatus2": getattr(guest, "toolsVersionStatus2", None),
+        "config.changeTrackingEnabled": getattr(
+            config, "changeTrackingEnabled", None),
+        "config.extraConfig": getattr(config, "extraConfig", None),
+        "config.hardware.device": getattr(
+            getattr(config, "hardware", None), "device", None),
+    }
+
+    def show(value):
+        return "unknown" if value is None else value
+
+    lines = [
+        f"VMware Tools and CBT for VM {vm.name} ({vm._moId}):", "",
+        f"Tools installed: {show(_tools_installed(props, {}))}",
+        f"Tools running status: {show(getattr(guest, 'toolsRunningStatus', None))}",
+        f"Tools version status: {show(props['guest.toolsVersionStatus2'])}",
+        f"Tools version: {show(getattr(guest, 'toolsVersion', None))}", "",
+        f"CBT status: {show(_cbt_status(props, {}))}",
+        f"ctkEnabled = {show(props['config.changeTrackingEnabled'])}",
+    ]
+    disks = cbt_disks(props)
+    if disks is None:
+        lines.append("Per-disk ctkEnabled: unknown (VM config not readable)")
+    elif not disks:
+        lines.append("No virtual disks")
+    else:
+        lines += [f"{disk['address']}.ctkEnabled = {disk['enabled']}"
+                  f"  ({disk['label']})" for disk in disks]
+    return "\n".join(lines)
