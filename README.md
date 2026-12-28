@@ -201,7 +201,7 @@ Tagging uses the CIS REST API under `/rest/com/vmware/cis/tagging`. Association 
 |------|-------------|------------|
 | `list_vms` | List all virtual machines | `hostname` |
 | `get_vm_details` | Get detailed VM information | `vm_id`, `hostname` |
-| `check_vm_tools_and_cbt` | Check VMware Tools and Changed Block Tracking (read-only) | `vm_id` (optional; omit for all VMs), `only_issues`, `limit`, `hostname` |
+| `check_vm_tools_and_cbt` | Check VMware Tools and Changed Block Tracking (read-only) | `vm_id` (name or ID, or a list), or `all_vms` with `only_issues`, `limit`; `hostname` |
 | `power_on_vm` | Power on a virtual machine | `vm_id`, `hostname` |
 | `power_off_vm` | Power off a virtual machine | `vm_id`, `hostname` |
 
@@ -213,7 +213,8 @@ never as disabled. Tools state on a powered-off VM may be missing or stale.
 
 ```python
 check_vm_tools_and_cbt(vm_id="web-server-01")
-check_vm_tools_and_cbt(only_issues=True)
+check_vm_tools_and_cbt(vm_id=["web-server-01", "vm-94"])
+check_vm_tools_and_cbt(all_vms=True, only_issues=True)
 ```
 
 ### Infrastructure Management

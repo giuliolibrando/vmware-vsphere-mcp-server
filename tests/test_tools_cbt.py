@@ -107,12 +107,13 @@ def fleet(monkeypatch):
                        if k in path_specs[vim_type]}) for obj, props in pairs]
     monkeypatch.setattr(inventory, "_collect", collect)
     client = Mock()
+    monkeypatch.setenv("VCENTER_ALLOWED_HOSTS", "vc")
     monkeypatch.setattr(server, "PyVmomiClient", Mock(return_value=client))
     return SimpleNamespace(client=client, requested=requested)
 
 
 def test_fleet_report(fleet):
-    out = server.check_vm_tools_and_cbt(hostname="vc")
+    out = server.check_vm_tools_and_cbt(hostname="vc", all_vms=True)
     assert "True: 2 (50.0%)" in out          # tools_installed
     assert "enabled: 2 (50.0%)" in out       # cbt_status
     assert "Matched 4 of 4 VMs" in out
@@ -120,7 +121,8 @@ def test_fleet_report(fleet):
 
 
 def test_fleet_only_issues_keeps_unreadable_vms(fleet):
-    out = server.check_vm_tools_and_cbt(hostname="vc", only_issues=True)
+    out = server.check_vm_tools_and_cbt(
+        hostname="vc", all_vms=True, only_issues=True)
     assert "Matched 3 of 4 VMs" in out
     assert "• good" not in out
     for name in ("half", "no-tools", "unreadable"):
@@ -172,4 +174,30 @@ def test_unknown_vm_and_connection_errors(fleet, monkeypatch):
     assert "not found" in server.check_vm_tools_and_cbt(vm_id="nope", hostname="vc")
     monkeypatch.setattr(server, "PyVmomiClient",
                         Mock(side_effect=ConnectionError("Connection refused")))
-    assert "Connection failed" in server.check_vm_tools_and_cbt(hostname="vc")
+    assert "Connection failed" in server.check_vm_tools_and_cbt(vm_id="web", hostname="vc")
+
+
+@pytest.mark.parametrize("kwargs", [
+    {}, {"vm_id": " "}, {"vm_id": []}, {"only_issues": True},
+    {"vm_id": "web", "all_vms": True},
+])
+def test_never_scans_all_vms_by_accident(fleet, kwargs):
+    out = server.check_vm_tools_and_cbt(hostname="vc", **kwargs)
+    assert out.startswith("Error:")
+    server.PyVmomiClient.assert_not_called()
+
+
+def test_several_vms_checks_only_those_and_reports_missing(fleet, monkeypatch):
+    vms = {"web": _vm(), "vm-1": _vm()}
+    asked = []
+
+    def find(client, object_type, ident, prefix):
+        asked.append(ident)
+        return vms.get(ident), None if ident in vms else f"'{ident}' not found"
+    monkeypatch.setattr(server, "find_object", find)
+    out = server.check_vm_tools_and_cbt(
+        vm_id=["web", "typo", " web ", "vm-1"], hostname="vc")
+    assert asked == ["web", "typo", "vm-1"]
+    assert out.count("VMware Tools and CBT for VM") == 2
+    assert "'typo' not found" in out
+    fleet.client.close.assert_called_once_with()

@@ -8,7 +8,7 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -18,6 +18,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from .credentials import resolve_vcenter_host
 from .identifiers import url_part
 from .vsphere_client import VSphereClient
 from .tagging import TaggingClient
@@ -367,16 +368,21 @@ def get_vm_details(vm_id: str, hostname: Optional[str] = None) -> str:
 
 
 @_tool(_READ_ONLY)
-def check_vm_tools_and_cbt(vm_id: Optional[str] = None,
+def check_vm_tools_and_cbt(vm_id: Optional[Union[str, List[str]]] = None,
+                           all_vms: bool = False,
                            only_issues: bool = False, limit: int = 50,
                            hostname: Optional[str] = None) -> str:
     """Check whether VMware Tools is installed and Changed Block Tracking
-    (CBT) is enabled, for one VM or across all VMs. Changes nothing.
+    (CBT) is enabled on the given VM or VMs only. Changes nothing.
 
-    With vm_id: Tools state, the VM-level ctkEnabled flag, and the flag of
-    every virtual disk (e.g. scsi0:0.ctkEnabled).
+    Reports, per VM: Tools state, the VM-level ctkEnabled flag, and the flag
+    of every virtual disk (e.g. scsi0:0.ctkEnabled). If the user did not name
+    a VM, ask which one; set all_vms=True only when they ask for all VMs
+    (counts, then one row per VM).
 
-    Without vm_id: counts across all VMs, then one row per VM.
+    Examples:
+      One VM: vm_id="web-server-01" or vm_id="vm-94"
+      Several: vm_id=["web-server-01", "vm-94"]
 
     CBT status is "enabled" only when the VM flag and all disk flags are
     set, "partial" when some are, "disabled" when none is. "unknown" (or
@@ -386,28 +392,42 @@ def check_vm_tools_and_cbt(vm_id: Optional[str] = None,
     cbt_status.
 
     Args:
-        vm_id: Virtual machine ID (vm-###) or name; omit to check all VMs
-        only_issues: all-VM mode: list only VMs where Tools is not confirmed
+        vm_id: VM ID (vm-###) or exact name, or a list of them; required
+            unless all_vms is True
+        all_vms: check every VM instead (default False)
+        only_issues: with all_vms: list only VMs where Tools is not confirmed
             installed or CBT is not fully enabled
-        limit: all-VM mode: max VMs listed (default 50; 0 = unlimited)
+        limit: with all_vms: max VMs listed (default 50; 0 = unlimited)
         hostname: vCenter host (optional, defaults to VCENTER_HOST; other hosts must be in VCENTER_ALLOWED_HOSTS)
     """
-    hostname = hostname or os.environ.get("VCENTER_HOST")
-    if not hostname:
-        return "Error: No hostname provided and VCENTER_HOST not set in environment"
+    try:
+        hostname = resolve_vcenter_host(hostname)
+    except ValueError as e:
+        return f"Error: {e}"
 
+    requested = [vm_id] if isinstance(vm_id, str) else (vm_id or [])
+    # Strip, drop blanks and repeats, keep the caller's order.
+    idents = list(dict.fromkeys(i.strip() for i in requested if i.strip()))
+    if idents and all_vms:
+        return "Error: Use either vm_id or all_vms=True, not both"
+    if not idents and not all_vms:
+        return ("Error: No VM given. Set vm_id to a VM name or ID (or a list "
+                "of them), or all_vms=True to check every VM")
+
+    target = f"VM {', '.join(idents)}" if idents else "all VMs"
     pv_client = None
     try:
         pv_client = PyVmomiClient(host=hostname)
-        if vm_id is None:
+        if all_vms:
             return tools_cbt_report(pv_client, only_issues=only_issues,
                                     limit=limit)
-        vm, error = find_object(pv_client, "vm", vm_id, "vm-")
-        if vm is None:
-            return error or f"VM '{vm_id}' not found"
-        return tools_cbt_detail(vm)
+        reports = []
+        for ident in idents:
+            vm, error = find_object(pv_client, "vm", ident, "vm-")
+            reports.append(tools_cbt_detail(vm) if vm is not None
+                           else error or f"VM '{ident}' not found")
+        return "\n\n".join(reports)
     except Exception as e:
-        target = f"VM {vm_id}" if vm_id else "all VMs"
         return _handle_error(e, f"checking VMware Tools and CBT for {target}")
     finally:
         if pv_client is not None:
